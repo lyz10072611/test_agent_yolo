@@ -22,8 +22,133 @@ __all__ = (
     "Concat",
     "RepConv",
     "Index",
+    "DCC",
+    "DNSConv",
+    "ConvNeXtBlock"
 )
 
+
+
+class GRN(nn.Module):
+    """全局响应归一化(ConvNeXt V2核心)"""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.zeros(1, dim, 1, 1))
+        self.beta = nn.Parameter(torch.zeros(1, dim, 1, 1))
+
+    def forward(self, x):
+        Gx = torch.norm(x, p=2, dim=(2, 3), keepdim=True)
+        Nx = Gx / (Gx.mean(dim=1, keepdim=True) + 1e-6)
+        return self.gamma * (x * Nx) + self.beta + x
+
+
+class ConvNeXtBlock(nn.Module):
+    def __init__(self, c1, c2, k=7, s=1, layer_scale=1e-6):
+        super().__init__()
+        p = k // 2
+
+        # 残差连接适配器 (关键修复：统一使用1x1卷积处理通道变化)
+        self.use_res = (c1 == c2 and s == 1)
+        self.res_conv = nn.Sequential(
+            nn.Conv2d(c1, c2, 1, stride=1),  # 步长固定为1
+            nn.BatchNorm2d(c2)
+        ) if not self.use_res else nn.Identity()
+
+        # 统一的下采样模块 (确保空间尺寸一致)
+        self.downsample = nn.AvgPool2d(kernel_size=2, stride=2) if s > 1 else nn.Identity()
+
+        # 深度卷积 (固定步长1)
+        self.dwconv = nn.Conv2d(c1, c1, k, stride=1, padding=p, groups=c1)
+        self.norm = nn.LayerNorm(c1, eps=1e-6)
+
+        # 倒置瓶颈+GRN
+        self.pwconv = nn.Sequential(
+            nn.Conv2d(c1, 4 * c2, 1),
+            nn.GELU(),
+            GRN(4 * c2),
+            nn.Conv2d(4 * c2, c2, 1)
+        )
+        self.gamma = nn.Parameter(layer_scale * torch.ones(c2))
+
+    def forward(self, x):
+        # 残差分支处理
+        residual = self.res_conv(x)
+        if hasattr(self, 'downsample') and not isinstance(self.downsample, nn.Identity):
+            residual = self.downsample(residual)
+
+        # 主分支处理
+        x = self.dwconv(x)
+        x = self.downsample(x)  # 统一应用下采样
+
+        # 通道归一化
+        x = x.permute(0, 2, 3, 1)
+        x = self.norm(x)
+        x = x.permute(0, 3, 1, 2)
+
+        x = self.pwconv(x)
+
+        # 尺寸调试输出 (训练时可暂时启用)
+        # print(f"Residual shape: {residual.shape}, Main shape: {x.shape}")
+
+        return residual + self.gamma.view(1, -1, 1, 1) * x
+
+#可变形补偿卷积
+class DCC(nn.Module):
+    def __init__(self, in_c, out_c, kernel=3):
+        super().__init__()
+        self.offset = nn.Conv2d(in_c, 2 * kernel * kernel, kernel, padding=1)
+        self.conv = nn.Conv2d(in_c, out_c, kernel, padding=1)
+
+    def forward(self, x):
+        offset = self.offset(x)
+        return self.conv(deform_conv2d(x, offset)) + x  # 残差连接
+
+#引入动态噪声抑制卷积
+class DNSConv(nn.Module):
+    def __init__(self, in_c, out_c, kernel=3):
+        super().__init__()
+        self.base_conv = nn.Conv2d(in_c, out_c, kernel, padding=kernel // 2)
+        self.noise_branch = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(out_c, out_c // 4, 1),
+            nn.ReLU(),
+            nn.Conv2d(out_c // 4, 1, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x):
+        base = self.base_conv(x)
+        noise_mask = 1 - self.noise_branch(base)  # 噪声抑制系数
+        return base * noise_mask
+
+#引入GhostConv
+class GhostConv(nn.Module):
+    # Ghost Convolution https://github.com/huawei-noah/ghostnet
+    def __init__(self, c1, c2, k=1, s=1, g=1, act=True):  # ch_in, ch_out, kernel, stride, groups
+        super().__init__()
+        c_ = c2 // 2  # hidden channels
+        self.cv1 = Conv(c1, c_, k, s, None, g, act)
+        self.cv2 = Conv(c_, c_, 5, 1, None, c_, act)
+
+    def forward(self, x):
+        y = self.cv1(x)
+        return torch.cat((y, self.cv2(y)), 1)
+
+
+class Ghost(nn.Module):
+    # Ghost Bottleneck https://github.com/huawei-noah/ghostnet
+    def __init__(self, c1, c2, k=3, s=1):  # ch_in, ch_out, kernel, stride
+        super(Ghost, self).__init__()
+        c_ = c2 // 2
+        self.conv = nn.Sequential(GhostConv(c1, c_, 1, 1),  # pw
+                                  DWConv(c_, c_, k, s, act=False) if s == 2 else nn.Identity(),  # dw
+                                  GhostConv(c_, c2, 1, 1, act=False))  # pw-linear
+        self.shortcut = nn.Sequential(DWConv(c1, c1, k, s, act=False),
+                                      Conv(c1, c2, 1, 1, act=False)) if s == 2 else nn.Identity()
+
+    def forward(self, x):
+        return self.conv(x) + self.shortcut(x)
 
 def autopad(k, p=None, d=1):  # kernel, padding, dilation
     """Pad to 'same' shape outputs."""

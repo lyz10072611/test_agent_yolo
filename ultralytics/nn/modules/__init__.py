@@ -43,6 +43,7 @@ from .block import (
     C2fPSA,
     C3Ghost,
     C3k2,
+    CBAM,
     C3x,
     CBFuse,
     CBLinear,
@@ -59,6 +60,13 @@ from .block import (
     ResNetLayer,
     SCDown,
     TorchVision,
+    CBAM,
+    GhostConv,
+    LiteEnhanceUNet,
+    new_LiteEnhanceUNet,
+    FastEnhanceNetWithAdjust,
+    ConvNeXtBlock
+
 )
 from .conv import (
     CBAM,
@@ -75,6 +83,9 @@ from .conv import (
     LightConv,
     RepConv,
     SpatialAttention,
+    DNSConv,
+    ConvNeXtBlock
+
 )
 from .head import (
     OBB,
@@ -179,4 +190,10 @@ __all__ = (
     "TorchVision",
     "Index",
     "A2C2f",
+    "LiteEnhanceUNet",
+    "new_LiteEnhanceUNet",
+    "FastEnhanceNetWithAdjust",
+    "DNSConv",
+    "ConvNeXtBlock"
+
 )

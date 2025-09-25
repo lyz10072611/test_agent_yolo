@@ -9,7 +9,13 @@ from ultralytics.utils.torch_utils import fuse_conv_and_bn
 
 from .conv import Conv, DWConv, GhostConv, LightConv, RepConv, autopad
 from .transformer import TransformerBlock
-
+from CBAM import CBAM
+from DFF import C3k2_DFF_1
+from DFF import C3k2_DFF_2
+from Enhance import *
+from fastEnhance import *
+from fast_adjust_enhance import *
+from NEXT import *
 __all__ = (
     "DFL",
     "HGBlock",
@@ -50,6 +56,12 @@ __all__ = (
     "PSA",
     "SCDown",
     "TorchVision",
+    "CBAM",
+    "LiteEnhanceUNet",
+    "new_LiteEnhanceUNet",
+    "FastEnhanceNetWithAdjust",
+    "ConvNeXtBlock"
+
 )
 
 
@@ -1495,6 +1507,41 @@ class C2PSA(nn.Module):
         b = self.m(b)
         return self.cv2(torch.cat((a, b), 1))
 
+
+# --- 新增自定义模块 ---
+class GhostConv(nn.Module):
+    def __init__(self, c1, c2, k=3, s=1, g=1, act=True):
+        super().__init__()
+        c_ = c2 // 2
+        self.conv = nn.Sequential(
+            nn.Conv2d(c1, c_, k, s, (k - 1) // 2, groups=g, bias=False),
+            nn.BatchNorm2d(c_),
+            nn.SiLU() if act else nn.Identity(),
+            nn.Conv2d(c_, c_, 3, 1, 1, groups=c_, bias=False),
+            nn.BatchNorm2d(c_),
+        )
+        self.shortcut = nn.Conv2d(c1, c2, 1, s, 0) if (c1 != c2 or s != 1) else nn.Identity()
+
+    def forward(self, x):
+        return torch.cat([self.conv(x), self.shortcut(x)], dim=1)
+
+
+class EMA(nn.Module):
+    def __init__(self, channels, reduction=8):
+        super().__init__()
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.fc = nn.Sequential(
+            nn.Linear(channels, channels // reduction),
+            nn.ReLU(),
+            nn.Linear(channels // reduction, channels),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x):
+        b, c, _, _ = x.size()
+        y = self.avg_pool(x).view(b, c)
+        y = self.fc(y).view(b, c, 1, 1)
+        return x * y
 
 class C2fPSA(C2f):
     """
